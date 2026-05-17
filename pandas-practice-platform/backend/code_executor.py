@@ -178,65 +178,68 @@ class CodeExecutor:
 
     def _execute_unix(self, code: str, data: List[Dict[str, Any]],
                       columns: List[str], project_id: Optional[str] = None) -> CodeExecutionResult:
-        """Unix 平台代码执行（使用 signal.SIGALRM 实现超时）"""
+        """Unix 平台代码执行（使用子线程实现超时，兼容多线程环境如 uvicorn）"""
         result = CodeExecutionResult()
         stdout_capture = io.StringIO()
         stderr_capture = io.StringIO()
 
-        # 设置超时
-        old_handler = signal.signal(signal.SIGALRM, _timeout_handler)
-        signal.alarm(self.TIMEOUT_SECONDS)
-
-        # 设置内存限制
-        old_limit = None
-        if 'resource' in sys.modules:
-            old_limit = resource.getrlimit(resource.RLIMIT_AS)
-            max_memory_bytes = self.MAX_MEMORY_MB * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (max_memory_bytes, max_memory_bytes))
-
         import time
         start_time = time.time()
 
+        # 用于线程间通信
+        exec_result = {"done": False, "error": None, "local_vars": None}
+
+        def _run_code():
+            try:
+                local_vars = self._prepare_environment(data, columns, project_id)
+                with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
+                    exec(code, local_vars)
+                exec_result["local_vars"] = local_vars
+            except Exception as e:
+                exec_result["error"] = e
+            finally:
+                exec_result["done"] = True
+
+        # 检查危险导入（在主线程提前检查）
         try:
-            # 检查危险导入
             self._check_imports(code)
-
-            # 准备执行环境
-            local_vars = self._prepare_environment(data, columns, project_id)
-
-            # 捕获输出
-            with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
-                exec(code, local_vars)
-
-            # 收集结果
-            result.stdout = stdout_capture.getvalue()
-            result.stderr = stderr_capture.getvalue()
-            result.local_vars = local_vars
-
-            # 如果没有输出，尝试检测变量
-            if not result.stdout.strip():
-                result.stdout = self._detect_variables(local_vars)
-
-        except TimeoutException as e:
+        except ImportError as e:
             result.error = str(e)
-            result.stdout = stdout_capture.getvalue()
-            result.stderr = stderr_capture.getvalue()
-        except MemoryError:
-            result.error = f"内存超限（限制 {self.MAX_MEMORY_MB} MB）"
-            result.stdout = stdout_capture.getvalue()
-            result.stderr = stderr_capture.getvalue()
-        except Exception as e:
-            result.error = f"{str(e)}\n{traceback.format_exc()}"
-            result.stdout = stdout_capture.getvalue()
-            result.stderr = stderr_capture.getvalue()
-        finally:
-            signal.alarm(0)
-            signal.signal(signal.SIGALRM, old_handler)
-            if old_limit and 'resource' in sys.modules:
-                resource.setrlimit(resource.RLIMIT_AS, old_limit)
-
             result.execution_time_ms = (time.time() - start_time) * 1000
+            return result
 
+        # 在子线程中执行代码
+        exec_thread = threading.Thread(target=_run_code)
+        exec_thread.daemon = True
+        exec_thread.start()
+        exec_thread.join(timeout=self.TIMEOUT_SECONDS)
+
+        if exec_thread.is_alive():
+            # 超时：无法真正终止线程，但标记为超时并返回
+            result.error = "代码执行超时（限制10秒）"
+            result.stdout = stdout_capture.getvalue()
+            result.stderr = stderr_capture.getvalue()
+            result.execution_time_ms = (time.time() - start_time) * 1000
+            return result
+
+        if exec_result["error"]:
+            if isinstance(exec_result["error"], MemoryError):
+                result.error = f"内存超限（限制 {self.MAX_MEMORY_MB} MB）"
+            else:
+                exc = exec_result["error"]
+                exc_type = type(exc).__name__
+                result.error = f"{exc_type}: {str(exc)}\n{traceback.format_exc()}"
+
+        result.stdout = stdout_capture.getvalue()
+        result.stderr = stderr_capture.getvalue()
+        if exec_result["local_vars"]:
+            result.local_vars = exec_result["local_vars"]
+
+        # 如果没有输出，尝试检测变量
+        if not result.stdout.strip() and not result.error:
+            result.stdout = self._detect_variables(result.local_vars)
+
+        result.execution_time_ms = (time.time() - start_time) * 1000
         return result
 
     def _check_imports(self, code: str):
